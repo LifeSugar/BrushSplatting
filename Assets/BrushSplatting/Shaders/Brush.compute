@@ -1,0 +1,415 @@
+// DX11 / SM5. All coordinates are camera-target texels. No CPU-generated stroke lists.
+#pragma kernel Analyze
+#pragma kernel Spread
+#pragma kernel Settle
+#pragma kernel ClearBins
+#pragma kernel Generate
+#pragma kernel Raster
+#pragma kernel PixelReference REFETCH
+#pragma kernel AllLayers FULL_STACK
+#pragma kernel GridReference GRID_SCAN
+#pragma kernel ResolvePaint
+#pragma target 5.0
+
+float4 _Size, _Layout, _Grid[3]; // tile counts xy, half-res field size zw. Grid = cells.xy, pitch, base ID
+float4 _Mark, _Look, _Frame;
+uint _Step, _StrokeCount, _Path;
+float _Exposure,_Simplify,_Grain;
+float4 _Nib; // relative length, width, pressure and crossing angle in radians
+float4 _Guide, _Current;
+Texture2D<float4> _Vectors;
+Texture2D<float4> _Lit, _Normals, _Field, _Pigment, _Previous, _Atlas;
+Texture2D<float2> _Velocity;
+Texture2D<float> _Depth;
+RWTexture2D<float4> _OutField, _PaintOut, _Final;
+SamplerState sampler_linear_clamp;
+float luminance(float3 c){ return dot(c,float3(.2126,.7152,.0722)); }
+uint hash32(uint n)
+{
+    n ^= n>>16; n*=0x7feb352du; n ^= n>>15; n*=0x846ca68bu;
+    return n^(n>>16);
+}
+float unit(uint v){return (v&65535u)*(1.0/65536.0);}
+float2 noise2(uint n){ return float2(unit(n),unit(n>>16)); }
+int2 validPixel(int2 p){ return clamp(p,0,(int2)_Size.xy-1); }
+float3 scene(float2 p){ return max(0,_Lit.SampleLevel(sampler_linear_clamp,p*_Size.zw,0).rgb); }
+float4 fieldAt(float2 pos){ return _Field.SampleLevel(sampler_linear_clamp,pos*_Size.zw,0); }
+
+// Double-angle guide vectors are undirected: overlapping reversed paths reinforce each other.
+float3 guideAt(float2 uv)
+{
+    if(_Guide.y<=0)return 0;
+    uv.x=(uv.x-.5)*_Guide.x+.5;
+    float3 v=_Vectors.SampleLevel(sampler_linear_clamp,uv,0).xyz;
+    float weight=saturate(length(v.xy))*_Guide.y*saturate((.5-abs(uv.x-.5))*16);
+    return float3(v.xy/max(length(v.xy),.00001),weight);
+}
+
+// Structure tensor in doubled-angle form: antiparallel tangents reinforce one another.
+void features(int2 p, out float3 N, out float2 value)
+{
+    p=validPixel(p);
+    N=_Normals[p].xyz;
+    value=float2(sqrt(max(0,luminance(_Lit[p].rgb))),_Depth[p]);
+}
+[numthreads(8,8,1)]
+void Analyze(uint2 tid:SV_DispatchThreadID)
+{
+    if(any(tid >= (uint2)_Layout.zw))return;
+    int2 p=tid*2+1;
+    float3 a,b,c,d;
+    float2 L,R,U,D;
+    features(p-int2(2,0),a,L); features(p+int2(2,0),b,R);
+    features(p-int2(0,2),c,U); features(p+int2(0,2),d,D);
+    float2 z=float2(R.y-L.y,D.y-U.y)/max(.0005,max(max(L.y,R.y),max(U.y,D.y)));
+    float2 g=clamp(float2(R.x-L.x,D.x-U.x),-1,1);
+    float3 nx=b-a,ny=d-c;
+    float xx=g.x*g.x+.14*dot(nx,nx)+.35*z.x*z.x;
+    float yy=g.y*g.y+.14*dot(ny,ny)+.35*z.y*z.y;
+    float xy=g.x*g.y+.14*dot(nx,ny)+.35*z.x*z.y;
+    float power=sqrt(xx+yy);
+    float edge=saturate(power*2.8);
+    _OutField[tid]=float4(float2(yy-xx,-2*xy)*edge/max(xx+yy,.00001),edge,edge);
+}
+[numthreads(8,8,1)]
+void Spread(uint2 tid:SV_DispatchThreadID)
+{
+    if(any(tid >= (uint2)_Layout.zw))return;
+    float4 center=_Field[tid];
+    float2 sum=0;
+    float e=0;
+    [unroll]for(int y=-1;y<=1;y++)
+    [unroll]for(int x=-1;x<=1;x++)
+    {
+        float4 f=_Field[clamp(int2(tid)+int2(x,y)*int(_Step),0,(int2)_Layout.zw-1)];
+        float w=(x==0?2:1)*(y==0?2:1);
+        sum+=w*f.xy;
+        e+=w*f.z;
+    }
+    float retain=.27+.37*center.w;
+    if (_Step>=15)
+    {
+        float2 flow=lerp(sum/16,center.xy,saturate(.24+2*length(center.xy)));
+        _OutField[tid]=float4(flow,center.zw);
+        return;
+    }
+    _OutField[tid]=float4(lerp(sum/16,center.xy,retain),lerp(e/16,center.z,.32),center.w);
+}
+
+// For fixed gallery cameras, damp the tensor before extracting a direction.
+Texture2D<float4> _OldTensor;
+[numthreads(8,8,1)]
+void Settle(uint2 tid:SV_DispatchThreadID)
+{
+    if(any(tid>=(uint2)_Layout.zw))return;
+    float4 now=_Field[tid];
+    if(_Current.z>0)
+    {
+        float4 prior=_OldTensor[tid];
+        float follow=_Current.z*(1-.36*smoothstep(.27,.79,abs(prior.w-now.w)));
+        now=lerp(now,prior,follow);
+    }
+    _OutField[tid]=now;
+}
+struct Stroke
+{
+    float2 center, tangent;        // unit tangent
+    float2 halfSize;
+    uint pigment0,pigment1;        // 3 RGB pairs as half components
+    uint pigment2,hash;
+    float opacity,edge;
+};
+RWStructuredBuffer<Stroke> _OutStrokes;
+StructuredBuffer<Stroke> _Strokes;
+RWStructuredBuffer<uint> _Bits;
+StructuredBuffer<uint> _TileBits;
+uint pair16(float2 a){return f32tof16(a.x)|(f32tof16(a.y)<<16);}
+float2 unpair(uint n){return float2(f16tof32(n&65535u),f16tof32(n>>16));}
+float2 perpendicular(float2 dir){return float2(-dir.y,dir.x);}
+float3 vary(float3 c,uint id)
+{
+    // Mix in a local warm/cool direction in perceptual RGB. Hue rotation around
+    // the neutral axis gives blue notes violet/turquoise and reds rose/orange.
+    float2 rng=noise2(hash32(id^0x12345678u))*2-1;
+    float2 grain=noise2(hash32(id+4791u))*2-1;
+    float3 col=sqrt(max(0,c));
+    float gray=dot(col,1.0/3.0);
+    float3 tint=col-gray;
+    float angle=.46*rng.x*_Mark.w;
+    float si,co;
+    sincos(angle,si,co);
+    float3 turn=cross(float3(.57735,.57735,.57735),tint);
+    float3 hue=tint*co+turn*si;
+    float3 body=gray+hue*_Look.x*(1+grain.y*.24*_Mark.w);
+    float3 warmth=float3(1,.19,-.93)*rng.y + float3(.45,-.85,.43)*grain.y;
+    body+=_Mark.w*(.138*grain.x*body+(.017+.065*gray)*warmth);
+    // Pale scumbles break up uniform, fully saturated pigment.
+    body=lerp(body,float3(1,.87,.72)*sqrt(max(0,gray)),saturate(.18+.38*rng.y)*_Mark.w*.43);
+    float3 pigment=max(0,body)*max(0,body)*_Exposure;
+    // A luminance-preserving soft shoulder for glazed highlights.
+    float peak=max(pigment.x,max(pigment.y,pigment.z));
+    float excess=max(0,peak-.57);
+    return pigment*min(1.,(.57+excess/(1+excess*2.33))/max(.0001,peak));
+}
+void shade(Stroke s,out float3 a,out float3 b)
+{
+    float2 dx=s.tangent*s.halfSize.x*.91;
+    float3 mid=scene(s.center);
+    // Rearranged three-point blend: interpolate premixed endpoints once per fragment.
+    float pull=_Mark.z*(1-.36*s.edge);
+    float3 tipA=scene(s.center-dx), tipB=scene(s.center+dx);
+    float3 light=sqrt(max(0,float3(luminance(mid),luminance(tipA),luminance(tipB))));
+    float2 gate=1-.9*smoothstep(.13,.52,abs(light.xx-light.yz));
+    a=vary(lerp(mid,tipA,pull*gate.x),s.hash);
+    b=vary(lerp(mid,tipB,pull*gate.y),s.hash);
+    b=lerp(b,vary(mid,s.hash+74u),.17*_Mark.w);
+}
+
+[numthreads(128,1,1)]
+void ClearBins(uint id:SV_DispatchThreadID)
+{
+    if(id<12u*(uint)_Layout.x*(uint)_Layout.y)_Bits[id]=0;
+}
+// With pitch>=4 px, a tile spans at most 4 cells. Max corner reach < 2.95 cells.
+// 11x11 candidates per layer fit 4 x 32 bits without overflow or an append cursor.
+// Set bits are traversed by layer then absolute row and column: stable even across tile boundaries.
+int2 startCell(int2 tile,int pitch){ return (int2)(((uint2)tile*16u)/(uint)pitch)-3; }
+[numthreads(128,1,1)]
+void Generate(uint id:SV_DispatchThreadID)
+{
+    if(id>=_StrokeCount)return;
+    uint layer=id>=(uint)_Grid[2].w?2u:(id>=(uint)_Grid[1].w?1u:0u);
+    int4 grid=(int4)_Grid[layer];
+    uint localID=id-grid.w;
+    int2 cell=int2(localID%grid.x,localID/grid.x);
+    uint seed=hash32(asuint(_Frame.z)^hash32(id+3353));
+    Stroke s=(Stroke)0;
+    float2 jitter=noise2(seed)-.5;
+    float2 p=(cell+.5+jitter*.93)*grid.z;
+    // Reject empty black background in reversed-Z targets.
+    if(_Depth[validPixel(int2(p))]<=0 && luminance(scene(p))<.00001){_OutStrokes[id]=s;return;}
+    float4 f=fieldAt(p);
+    float edge=saturate(f.z*2.9+f.w*.51);
+    float3 guide=guideAt(p*_Size.zw);
+    float steer=guide.z*(1-_Guide.z*saturate(f.w*1.85+f.z*.52));
+    float sweep=saturate(_Simplify+_Guide.w*steer*.55);
+    float accept=(layer==0 ? saturate(.03+edge*(.65+_Mark.x)*1.55) :
+                 (layer==1 ? saturate(.29+_Mark.x*.32+edge) : 1));
+    // Correlate size in patches, leaving the broad underpainting visible between clusters.
+    float spread=_Look.y;
+    float2 q=p/_Size.y;
+    float patchNoise=.50+.24*sin(q.x*34+sin(q.y*27)*1.8)+.23*cos(q.y*41-q.x*17);
+    float focus=saturate(f.w*1.6+f.z*1.12);
+    float fine=saturate(.014+focus*focus*(.87+_Mark.x)+.075*patchNoise);
+    float medium=saturate(.06+.46*patchNoise+.66*focus+.13*_Mark.x);
+    accept=lerp(accept,layer==0?fine:(layer==1?medium:1),spread);
+    if(layer<2)accept*=lerp(1,lerp(layer==0?.12:.34,1,saturate(f.w*1.9+f.z*.25)),sweep);
+    float coin=unit(hash32(seed+55));
+    float keep=_Current.w>0 && layer<2?smoothstep(-.115,.115,accept-coin):step(coin,accept);
+    if(keep<=0){_OutStrokes[id]=s;return;}
+    float2 jitterB=noise2(hash32(seed+111))-.5;
+    float2 uv=p/_Size.y;
+    float flow=.29*sin(uv.x*12+uv.y*5)+.16*sin(uv.y*23-uv.x*8)+.04;
+    float angle=.5*atan2(f.y,f.x+1.e-7);
+    float trust=saturate(length(f.xy)*15.0);
+    angle+=.5*atan2(sin(2*(flow-angle)),cos(2*(flow-angle)))*(1-trust);
+    float guideAngle=.5*atan2(guide.y,guide.x+1.e-7);
+    angle+=.5*atan2(sin(2*(guideAngle-angle)),cos(2*(guideAngle-angle)))*steer;
+    angle+=jitterB.x*(.16+_Mark.y*1.64)*(1-.81*edge)*(1-.53*sweep)*(1-.68*steer);
+    // Alternate hatching around the local flow. Keep the underlying pass aligned.
+    if(layer!=2) angle+=((seed & 64u)?1.:-1.)*_Nib.w*(1-.78*edge);
+    // Guide alpha is the weighted curve parameter. Phase propagates along the same path as the actors.
+    float wave=0;
+    if(_Current.y>0 && steer>.001)
+    {
+        float2 g=p*_Size.zw;g.x=(g.x-.5)*_Guide.x+.5;
+        float4 arc=_Vectors.SampleLevel(sampler_linear_clamp,g,0);
+        float phase=6.2831853*(3*arc.w/max(.001,arc.z)-_Current.x*2);
+        wave=steer*_Current.y*sin(phase);
+        angle+=wave*.115;
+    }
+    float2 dir;
+    sincos(angle,dir.y,dir.x);
+    if(_Current.y>0)p=clamp(p+wave*dir*grid.z*.28,(cell+.005)*grid.z,(cell+.995)*grid.z);
+    s.center=p; s.tangent=dir;
+    s.halfSize=grid.z*float2(1.96+jitterB.y*.72,.67+jitter.x*.30)*(1-.19*edge);
+    float2 sizeNoise=noise2(hash32(seed^0x797b2u));
+    float len=.73+.55*sizeNoise.x+.23*(patchNoise-.5);
+    float width=.60+.81*sizeNoise.y+.39*(patchNoise-.5);
+    float scale=layer==0?(1.03-.14*focus):(layer==1?1.04:1.26);
+    s.halfSize*=lerp(float2(1,1),float2(len,width)*scale,spread);
+    s.halfSize*=1+float2(.32+.2*steer,.14)*sweep;
+    s.halfSize*=_Nib.xy;
+    // A fixed radius bound is required by the 11x11 candidate masks.
+    s.halfSize*=min(1.,grid.z*2.94/length(s.halfSize));
+    s.hash=seed;s.edge=edge;
+    s.opacity=(layer==0?.84:(layer==1?.9:1))*(.91+.17*jitterB.x);
+    s.opacity*=(1+.18*spread*focus)*_Nib.z*keep;
+    if(_Path!=1)
+    {
+        float3 a,b;
+        shade(s,a,b);
+        s.pigment0=pair16(a.rg);s.pigment1=pair16(float2(a.b,b.r));s.pigment2=pair16(b.gb);
+    }
+    _OutStrokes[id]=s;
+    if(_Path==3)return;
+    float2 n=perpendicular(dir);
+    float2 extent=abs(dir)*s.halfSize.x+abs(n)*s.halfSize.y;
+    int2 lo=max(0,int2(floor((p-extent)/16)));
+    int2 hi=min((int2)_Layout.xy-1,int2(floor((p+extent)/16)));
+    [loop]for(int y=lo.y;y<=hi.y;++y)
+    [loop]for(int x=lo.x;x<=hi.x;++x)
+    {
+        float2 v=float2(x,y)*16+8-p;
+        // Separating axes of the oriented brush eliminate empty corners of the AABB.
+        if(any(abs(float2(dot(v,dir),dot(v,n)))>s.halfSize+8*(abs(dir.x)+abs(dir.y))))continue;
+        int2 key=cell-startCell(int2(x,y),grid.z);
+        uint bit=key.y*11+key.x;
+        uint addr=(y*(uint)_Layout.x+x)*12+layer*4+(bit>>5);
+        InterlockedOr(_Bits[addr],1u<<(bit&31u));
+    }
+}
+
+groupshared uint Masks[12], Prefix[12], Total;
+groupshared Stroke Cache[384];
+
+uint strokeIndex(int2 tile,uint word,uint bit,out bool valid)
+{
+    int4 g=int4(_Grid[word/4]);
+    uint key=(word%4)*32+bit;
+    int2 cell=startCell(tile,g.z)+int2(key%11,key/11);
+    valid=key<121u && all(cell>=0) && all(cell<g.xy);
+    return g.w+cell.y*g.x+cell.x;
+}
+void drawTile(uint2 tid,uint2 tile,uint lane)
+{
+    if(lane<12)
+    {
+#ifdef GRID_SCAN
+        Masks[lane]=0xffffffffu;
+#else
+        Masks[lane]=_TileBits[(tile.y*(uint)_Layout.x+tile.x)*12+lane];
+#endif
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(lane<12)
+    {
+        uint offset=0;
+        [unroll]for(uint j=0;j<12;j++)offset+=(j<lane?countbits(Masks[j]):0u);
+        Prefix[lane]=offset;
+        if(lane==11)Total=offset+countbits(Masks[lane]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for(uint slot=lane;slot<384;slot+=256)
+    {
+        uint word=slot>>5,b=slot&31;
+        uint mask=Masks[word], flag=1u<<b;
+        if(mask&flag)
+        {
+            bool valid;
+            uint index=strokeIndex(tile,word,b,valid);
+            Stroke s=(Stroke)0;
+            if(valid)s=_Strokes[index];
+            Cache[Prefix[word]+countbits(mask&(flag-1))]=s;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(any(tid>=(uint2)_Size.xy))return;
+    float2 p=tid+.5;
+    float left=1,height=0,markSize=0;
+    float3 color=0;
+    [loop]for(uint i=0;i<Total;i++)
+    {
+        Stroke s=Cache[i];
+        if(s.opacity<=0)continue;
+        float2 delta=p-s.center;
+        float2 st=float2(dot(delta,s.tangent),dot(delta,perpendicular(s.tangent)));
+        if(any(abs(st)>s.halfSize))continue;
+        float2 uv=st*(.5/s.halfSize)+.5;
+        float2 coord=(float2(s.hash&7u,(s.hash>>3)&7u)+uv)*.125;
+        float level=clamp(log2(23/max(1.,s.halfSize.x)),0,2);
+        float3 brush=_Atlas.SampleLevel(sampler_linear_clamp,coord,level).rgb;
+        float a=saturate(brush.g*s.opacity*(1.0-.84*dot(uv-.5,uv-.5)));
+        float3 c0,c1;
+#ifdef REFETCH
+        shade(s,c0,c1);
+#else
+        float2 middle=unpair(s.pigment1);
+        c0=float3(unpair(s.pigment0),middle.x);
+        c1=float3(middle.y,unpair(s.pigment2));
+#endif
+        float weight=left*a;
+        color+=weight*lerp(c0,c1,uv.x)*(1+.09*_Grain*(brush.b-.5));
+        if(_Frame.w==4)markSize+=weight*s.halfSize.x;
+        height+=weight*(brush.r+.16*unit(s.hash));
+        left*=1-a;
+#ifndef FULL_STACK
+        if(left<.012)break;
+#endif
+    }
+    color+=left*scene(p)*_Exposure;
+    if(_Frame.w==4)color=saturate(markSize/(_Grid[2].z*2.5)).xxx;
+    if(_Frame.w==5)color=(1-left).xxx;
+    if(_Frame.w==7)color=lerp(float3(.025,.055,.08),float3(1,.32,.035),saturate(Total/100.));
+    _PaintOut[tid]=float4(color,height);
+}
+
+[numthreads(16,16,1)]
+void Raster(uint2 p:SV_DispatchThreadID,uint2 t:SV_GroupID,uint l:SV_GroupIndex){drawTile(p,t,l);}
+[numthreads(16,16,1)]
+void PixelReference(uint2 p:SV_DispatchThreadID,uint2 t:SV_GroupID,uint l:SV_GroupIndex){drawTile(p,t,l);}
+[numthreads(16,16,1)]
+void AllLayers(uint2 p:SV_DispatchThreadID,uint2 t:SV_GroupID,uint l:SV_GroupIndex){drawTile(p,t,l);}
+[numthreads(16,16,1)]
+void GridReference(uint2 p:SV_DispatchThreadID,uint2 t:SV_GroupID,uint l:SV_GroupIndex){drawTile(p,t,l);}
+
+[numthreads(8,8,1)]
+void ResolvePaint(uint2 tid:SV_DispatchThreadID)
+{
+    if(any(tid>=(uint2)_Size.xy))return;
+    int2 p=tid;
+    float2 uv=(tid+.5)*_Size.zw;
+    float4 paint=_Pigment[p];
+    float3 raw=_Lit[p].rgb;
+    float4 x0=_Pigment[validPixel(p-int2(1,0))],x1=_Pigment[validPixel(p+int2(1,0))];
+    float4 y0=_Pigment[validPixel(p-int2(0,1))],y1=_Pigment[validPixel(p+int2(0,1))];
+    float3 rgb=paint.rgb;
+    float depth=_Depth[p];
+    // Limit extreme underpainting leaks without clipping a mark at every mesh boundary.
+    float anchor=luminance(raw)*_Exposure;
+    float spill=luminance(rgb);
+    float ceiling=.028+2.65*anchor;
+    rgb*=lerp(1,min(1,ceiling/max(spill,.0001)),.82);
+    if(anchor>.22 && spill<anchor*.19)
+        rgb+=raw*_Exposure*.23*saturate((anchor*.19-spill)/.18);
+    if(_Frame.x>0)
+    {
+        float2 motion=_Velocity[p];
+        float2 prevUV=uv-motion;
+        float4 prev=_Previous.SampleLevel(sampler_linear_clamp,prevUV,0);
+        float3 hi=max(max(x0.rgb,x1.rgb),max(y0.rgb,y1.rgb));
+        float3 lo=min(min(x0.rgb,x1.rgb),min(y0.rgb,y1.rgb));
+        float3 pad=abs(rgb)*.075+.012+_Current.w*.034;
+        bool ok=all(prevUV>0)&&all(prevUV<1)&&abs(prev.a-depth)<max(.00015,depth*.042);
+        if(ok)rgb=lerp(rgb,clamp(prev.rgb,min(lo,rgb)-pad,max(hi,rgb)+pad),_Frame.x);
+    }
+    // Store stabilized pigment, not the lit canvas. Lighting is applied exactly once on presentation.
+    float4 field=fieldAt(tid+.5);
+    int mode=(int)_Frame.w;
+    if(mode==9)
+    {
+        float3 g=guideAt(uv);
+        rgb=lerp(raw*.12,float3(.48+.43*g.x,.48+.43*g.y,.18),g.z);
+    }
+    if(mode==2)rgb=field.www;
+    if(mode==3)rgb=float3(.5+.5*field.xy/max(.02,length(field.xy)),.2+field.z);
+
+    if(mode==6)rgb=paint.aaa;
+    // Only the immediate silhouette may bleed onto a black clear color.
+    if (depth==0 && luminance(raw)<.00001 && (mode==0 || mode==8))
+        rgb*=smoothstep(.14,.59,field.w*.81+field.z*.77+paint.a*.08);
+    _Final[p]=float4(rgb,depth);
+}
+
+
+

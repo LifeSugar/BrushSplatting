@@ -1,0 +1,32 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1045 &1
+EditorBuildSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Scenes:
+  - enabled: 1
+    path: Assets/BrushSplatting/Demo/StillLife.unity
+    guid: d5e5171d200b3aa49b67b872fbb10f2f
+  - enabled: 1
+    path: Assets/BrushSplatting/Demo/Primitives.unity
+    guid: c91674fae22b73f428d38973d2f08f0a
+  - enabled: 1
+    path: Assets/BrushSplatting/Demo/Intersection.unity
+    guid: ddcdfb1052d604041a5bbcec549d4b53
+  - enabled: 1
+    path: Assets/BrushSplatting/Demo/Pyramid.unity
+    guid: c98abda6feb882342bead0be916a1c9c
+  - enabled: 1
+    path: Assets/BrushSplatting/Gallery/Mortefontaine.unity
+    guid: 2387df057a9483a48950ba22371f8824
+  - enabled: 1
+    path: Assets/BrushSplatting/Gallery/LeHavre.unity
+    guid: b93c00d29e83c574d9f2ec19f74307e0
+  - enabled: 1
+    path: Assets/BrushSplatting/Gallery/GrandeJatte.unity
+    guid: 0dcedfb573a704242971e8c4965afc5d
+  - enabled: 1
+    path: Assets/BrushSplatting/Gallery/SaintRemy.unity
+    guid: 97b61a14360b61b4aa9e584c605e779f
+  m_configObjects: {}
